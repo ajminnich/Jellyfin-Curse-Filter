@@ -81,6 +81,7 @@ Get-ChildItem -LiteralPath $resolvedMediaRoot -File -Filter $FilePattern |
             $firstTitle = ''
         }
         if ($firstTitle -eq $filteredTitle) {
+            & (Join-Path $PSScriptRoot 'verify_packet_layout.ps1') -MediaPath $playback -FfmpegPath $FfmpegPath
             if (Test-Path -LiteralPath $sidecar -PathType Leaf) {
                 Move-Item -LiteralPath $sidecar -Destination $cache -Force
             }
@@ -139,6 +140,7 @@ Get-ChildItem -LiteralPath $resolvedMediaRoot -File -Filter $FilePattern |
                 $audioCount -lt 2 -or [math]::Abs($sourceDuration - $newDuration) -gt 0.1) {
                 throw "Validation failed for remuxed file $($_.Name)"
             }
+            & (Join-Path $PSScriptRoot 'verify_packet_layout.ps1') -MediaPath $temp -FfmpegPath $FfmpegPath
 
             Move-Item -LiteralPath $temp -Destination $playback
             Move-Item -LiteralPath $sidecar -Destination $cache -Force

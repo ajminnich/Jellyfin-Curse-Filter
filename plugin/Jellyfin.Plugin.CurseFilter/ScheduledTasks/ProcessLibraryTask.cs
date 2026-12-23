@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Jellyfin.Plugin.CurseFilter.Configuration;
 using MediaBrowser.Controller.Library;
@@ -14,12 +16,16 @@ namespace Jellyfin.Plugin.CurseFilter.ScheduledTasks;
 public sealed class ProcessLibraryTask : IScheduledTask
 {
     private const string FilteredTrackTitle = "Filtered English (Bleep)";
-    private const string CaptionSelectionRevision = "2";
+    private const string CaptionSelectionRevision = "4";
 
     private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".webm"
     };
+
+    private static readonly HashSet<string> LanguageCodes = CultureInfo.GetCultures(CultureTypes.NeutralCultures)
+        .SelectMany(culture => new[] { culture.TwoLetterISOLanguageName, culture.ThreeLetterISOLanguageName })
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     private readonly ILibraryManager _libraryManager;
     private readonly ILogger<ProcessLibraryTask> _logger;
@@ -151,7 +157,8 @@ public sealed class ProcessLibraryTask : IScheduledTask
             return false;
         }
 
-        if (Path.GetFileNameWithoutExtension(path).EndsWith(" - Filtered", StringComparison.OrdinalIgnoreCase))
+        if (Path.GetFileNameWithoutExtension(path).EndsWith(" - Filtered", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".cursefilter.partial.mkv", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -244,17 +251,10 @@ public sealed class ProcessLibraryTask : IScheduledTask
 
         string playbackPath = Path.Combine(directory, $"{stem} - Filtered.mkv");
         string promotedPath = Path.Combine(directory, $"{stem}.mkv");
-        if (File.Exists(playbackPath)
-            && await HasFilteredTrackAsync(playbackPath, ffprobePath, cancellationToken).ConfigureAwait(false)
-            && await HasCompatibleVideoAsync(playbackPath, ffprobePath, cancellationToken).ConfigureAwait(false))
-        {
-            PromoteFilteredVersion(mediaPath, playbackPath, promotedPath);
-            ArchiveLegacySidecar(mediaPath, configuration.FilteredAudioCachePath);
-            _logger.LogInformation("Promoted the compatible filtered version to {Path}.", mediaPath);
-            return true;
-        }
-
-        if (File.Exists(playbackPath))
+        bool hasPlaybackCandidate = File.Exists(playbackPath);
+        if (hasPlaybackCandidate
+            && (!await HasFilteredTrackAsync(playbackPath, ffprobePath, cancellationToken).ConfigureAwait(false)
+                || !await HasCompatibleVideoAsync(playbackPath, ffprobePath, cancellationToken).ConfigureAwait(false)))
         {
             throw new IOException($"Refusing to replace an existing non-filtered media file: {playbackPath}");
         }
@@ -267,69 +267,167 @@ public sealed class ProcessLibraryTask : IScheduledTask
             configuration.FilteredAudioCachePath,
             $"{stem}.{cacheSuffix}.filtered.eng.mka");
         string cleanMarkerPath = outputPath + ".clean";
-        string legacySidecarPath = Path.Combine(directory, $"{stem}.default.filtered.eng.mka");
-        if (!File.Exists(outputPath) && File.Exists(legacySidecarPath))
-        {
-            File.Copy(legacySidecarPath, outputPath, true);
-        }
+        string analysisMarkerPath = outputPath + ".analysis";
+        string reportPath = Path.Combine(configuration.ReportCachePath, $"{stem}.{cacheSuffix}.censor.json");
 
         string? captionPath = null;
         string selectedMode = configuration.AnalysisMode.ToLowerInvariant();
         if (selectedMode != "audio")
         {
-            if (localCaptionPath is not null)
+            var source = new FileInfo(mediaPath);
+            string sourceRevision = $"{source.Length:x}-{source.LastWriteTimeUtc.Ticks:x}";
+            string candidateCaptionPath = Path.Combine(
+                configuration.CaptionCachePath,
+                $"{stem}.{cacheSuffix}.{sourceRevision}.eng.v{CaptionSelectionRevision}.srt");
+            bool hasEmbeddedCaption = File.Exists(candidateCaptionPath)
+                || await ExtractCaptionAsync(
+                    mediaPath,
+                    candidateCaptionPath,
+                    configuration.FfmpegPath,
+                    ffprobePath,
+                    cancellationToken).ConfigureAwait(false);
+            captionPath = localCaptionPath;
+            if (hasEmbeddedCaption && (captionPath is null || CountCaptionCues(candidateCaptionPath) > CountCaptionCues(captionPath)))
             {
-                captionPath = localCaptionPath;
+                captionPath = candidateCaptionPath;
+            }
+
+            if (captionPath is not null)
+            {
                 selectedMode = "captions";
+                _logger.LogDebug("Selected {CaptionPath} for profanity analysis of {Path}.", captionPath, mediaPath);
+            }
+            else if (selectedMode == "captions")
+            {
+                _logger.LogWarning("No usable English caption track was found for {Path}; skipping caption mode.", mediaPath);
+                return sidecarNeedsLibraryRefresh;
             }
             else
             {
-                string candidateCaptionPath = Path.Combine(
-                    configuration.CaptionCachePath,
-                    $"{stem}.{cacheSuffix}.eng.v{CaptionSelectionRevision}.srt");
-                if (File.Exists(candidateCaptionPath)
-                    || await ExtractCaptionAsync(
-                        mediaPath,
-                        candidateCaptionPath,
-                        configuration.FfmpegPath,
-                        ffprobePath,
-                        cancellationToken).ConfigureAwait(false))
-                {
-                    captionPath = candidateCaptionPath;
-                    selectedMode = "captions";
-                }
-                else if (selectedMode == "captions")
-                {
-                    _logger.LogWarning("No usable English caption track was found for {Path}; skipping caption mode.", mediaPath);
-                    return sidecarNeedsLibraryRefresh;
-                }
-                else
-                {
-                    selectedMode = "audio";
-                    _logger.LogInformation(
-                        "No usable English captions were found for {Path}; using caption-free audio analysis.",
-                        mediaPath);
-                }
+                selectedMode = "audio";
+                _logger.LogInformation(
+                    "No usable English captions were found for {Path}; using caption-free audio analysis.",
+                    mediaPath);
             }
         }
 
-        if (!File.Exists(outputPath) || configuration.OverwriteExisting)
+        string analysisSignature = GetAnalysisSignature(mediaPath, configuration, selectedMode, captionPath);
+        if (!configuration.OverwriteExisting && MarkerMatches(cleanMarkerPath, analysisSignature))
         {
-            string analysisSignature = GetAnalysisSignature(mediaPath, configuration, selectedMode, captionPath);
-            if (!configuration.OverwriteExisting
-                && File.Exists(cleanMarkerPath)
-                && File.ReadAllText(cleanMarkerPath).Equals(analysisSignature, StringComparison.Ordinal))
+            _logger.LogDebug("A current clean analysis already exists for {Path}.", mediaPath);
+            return sidecarNeedsLibraryRefresh;
+        }
+
+        if (configuration.OverwriteExisting || !File.Exists(outputPath) || !File.Exists(reportPath)
+            || !MarkerMatches(analysisMarkerPath, analysisSignature))
+        {
+            File.Delete(analysisMarkerPath);
+            File.Delete(cleanMarkerPath);
+            _logger.LogInformation("Creating filtered audio for {Path} in {Mode} mode.", mediaPath, selectedMode);
+            if (!await AnalyzeForPlaybackAsync(
+                    mediaPath, captionPath, selectedMode, outputPath, reportPath, configuration, cancellationToken)
+                .ConfigureAwait(false))
             {
-                _logger.LogDebug("A current clean analysis already exists for {Path}.", mediaPath);
+                File.WriteAllText(cleanMarkerPath, analysisSignature);
+                _logger.LogInformation("No configured profanity was detected in {Path}; no filtered copy is needed.", mediaPath);
                 return sidecarNeedsLibraryRefresh;
             }
 
-            _logger.LogInformation("Creating filtered audio for {Path} in {Mode} mode.", mediaPath, selectedMode);
-            var arguments = new List<string>
+            File.WriteAllText(analysisMarkerPath, analysisSignature);
+        }
+
+        string? repairedPlayback = null;
+        try
+        {
+            try
             {
-                configuration.PipelineScriptPath,
-                mediaPath
-            };
+                if (hasPlaybackCandidate)
+                {
+                    await VerifyBleepTimingAsync(mediaPath, playbackPath, reportPath, configuration, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    await InstallPlaybackSafeTrackAsync(
+                        mediaPath, outputPath, playbackPath, reportPath, configuration, ffprobePath, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (BleepTimingException exception)
+            {
+                _logger.LogWarning(
+                    "Bleep timing check failed for {Path}. Rebuilding from the saved timings. {Detail}",
+                    mediaPath, exception.Message);
+                repairedPlayback = Path.Combine(directory, $".{stem}.{Guid.NewGuid():N}.cursefilter.partial.mkv");
+                await RepairPlaybackAsync(
+                    mediaPath, outputPath, repairedPlayback, reportPath, configuration, ffprobePath, cancellationToken)
+                    .ConfigureAwait(false);
+                _logger.LogInformation("The rebuilt bleep track passed verification for {Path}.", mediaPath);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!analysisSignature.Equals(
+                    GetAnalysisSignature(mediaPath, configuration, selectedMode, captionPath), StringComparison.Ordinal))
+            {
+                throw new IOException("The source or analysis settings changed before promotion.");
+            }
+
+            string? rejectedPlayback = null;
+            if (repairedPlayback is not null && hasPlaybackCandidate)
+            {
+                rejectedPlayback = playbackPath + $".{Guid.NewGuid():N}.cursefilter-unverified";
+                File.Move(playbackPath, rejectedPlayback);
+            }
+
+            try
+            {
+                PromoteFilteredVersion(mediaPath, repairedPlayback ?? playbackPath, promotedPath);
+            }
+            catch
+            {
+                if (rejectedPlayback is not null)
+                {
+                    File.Move(rejectedPlayback, playbackPath);
+                }
+
+                throw;
+            }
+        }
+        catch (InvalidDataException)
+        {
+            File.Delete(analysisMarkerPath);
+            throw;
+        }
+        finally
+        {
+            if (repairedPlayback is not null)
+            {
+                File.Delete(repairedPlayback);
+            }
+        }
+
+        ArchiveLegacySidecar(mediaPath, configuration.FilteredAudioCachePath);
+        _logger.LogInformation("Verified and promoted bleeped playback for {Path}.", mediaPath);
+        return true;
+    }
+
+    private static bool MarkerMatches(string path, string signature)
+        => File.Exists(path) && File.ReadAllText(path).Equals(signature, StringComparison.Ordinal);
+
+    private static async Task<bool> AnalyzeForPlaybackAsync(
+        string mediaPath,
+        string? captionPath,
+        string selectedMode,
+        string outputPath,
+        string reportPath,
+        PluginConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        string temporaryAudio = outputPath + $".{Guid.NewGuid():N}.partial.mka";
+        string temporaryReport = reportPath + $".{Guid.NewGuid():N}.partial";
+        try
+        {
+            var arguments = new List<string> { configuration.PipelineScriptPath, mediaPath };
             if (captionPath is not null)
             {
                 arguments.Add(captionPath);
@@ -337,47 +435,109 @@ public sealed class ProcessLibraryTask : IScheduledTask
 
             arguments.AddRange(new[]
             {
-                "--output", outputPath,
+                "--output", temporaryAudio,
                 "--ffmpeg", configuration.FfmpegPath,
                 "--device", configuration.AnalysisDevice,
                 "--model", configuration.AlignmentModel,
                 "--mode", selectedMode,
                 "--transcription-model", configuration.TranscriptionModel,
-                "--report-dir", configuration.ReportCachePath
+                "--report-dir", configuration.ReportCachePath,
+                "--report-file", temporaryReport
             });
-            ProcessResult result = await RunProcessAsync(
-                configuration.PythonPath,
-                arguments,
-                cancellationToken).ConfigureAwait(false);
+            ProcessResult result = await RunProcessAsync(configuration.PythonPath, arguments, cancellationToken)
+                .ConfigureAwait(false);
             if (result.ExitCode != 0)
             {
                 throw new InvalidOperationException($"Analysis process exited with {result.ExitCode}: {result.Error}");
             }
 
-            if (!File.Exists(outputPath))
+            JsonNode report = JsonNode.Parse(File.ReadAllText(temporaryReport))
+                ?? throw new InvalidDataException("The timing report is empty.");
+            int intervalCount = report["interval_count"]?.GetValue<int>()
+                ?? throw new InvalidDataException("The timing report is missing its interval count.");
+            if (intervalCount < 0 || (intervalCount > 0) != File.Exists(temporaryAudio))
             {
-                File.WriteAllText(cleanMarkerPath, analysisSignature);
-                _logger.LogInformation("No configured profanity was detected in {Path}; no filtered copy is needed.", mediaPath);
-                return sidecarNeedsLibraryRefresh;
+                throw new InvalidDataException("The analysis report and rendered audio disagree.");
             }
 
-            if (File.Exists(cleanMarkerPath))
+            if (intervalCount > 0)
             {
-                File.Delete(cleanMarkerPath);
+                File.Move(temporaryAudio, outputPath, true);
             }
+
+            report["output_path"] = Path.GetFullPath(outputPath);
+            File.WriteAllText(temporaryReport, report.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temporaryReport, reportPath, true);
+            return intervalCount > 0;
+        }
+        finally
+        {
+            File.Delete(temporaryAudio);
+            File.Delete(temporaryReport);
+        }
+    }
+
+    private static async Task RepairPlaybackAsync(
+        string mediaPath,
+        string outputPath,
+        string playbackPath,
+        string reportPath,
+        PluginConfiguration configuration,
+        string ffprobePath,
+        CancellationToken cancellationToken)
+    {
+        string temporaryAudio = outputPath + $".{Guid.NewGuid():N}.repair.mka";
+        try
+        {
+            var arguments = new[]
+            {
+                configuration.PipelineScriptPath, mediaPath,
+                "--render-from-report", "--report-file", reportPath,
+                "--ffmpeg", configuration.FfmpegPath, "--output", temporaryAudio
+            };
+            ProcessResult result = await RunProcessAsync(configuration.PythonPath, arguments, cancellationToken)
+                .ConfigureAwait(false);
+            if (result.ExitCode != 0)
+            {
+                throw new IOException($"Could not rebuild the bleep track from the saved timings: {result.Error.Trim()}");
+            }
+
+            await InstallPlaybackSafeTrackAsync(
+                mediaPath, temporaryAudio, playbackPath, reportPath, configuration, ffprobePath, cancellationToken)
+                .ConfigureAwait(false);
+            File.Move(temporaryAudio, outputPath, true);
+        }
+        finally
+        {
+            File.Delete(temporaryAudio);
+        }
+    }
+
+    private static async Task VerifyBleepTimingAsync(
+        string mediaPath,
+        string playbackPath,
+        string reportPath,
+        PluginConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        var arguments = new[]
+        {
+            configuration.PipelineScriptPath, mediaPath,
+            "--verify-playback", playbackPath,
+            "--report-file", reportPath,
+            "--ffmpeg", configuration.FfmpegPath
+        };
+        ProcessResult result = await RunProcessAsync(configuration.PythonPath, arguments, cancellationToken)
+            .ConfigureAwait(false);
+        if (result.ExitCode == 3)
+        {
+            throw new BleepTimingException(result.Error.Trim());
         }
 
-        await InstallPlaybackSafeTrackAsync(
-            mediaPath,
-            outputPath,
-            playbackPath,
-            configuration.FfmpegPath,
-            ffprobePath,
-            cancellationToken).ConfigureAwait(false);
-        PromoteFilteredVersion(mediaPath, playbackPath, promotedPath);
-        ArchiveLegacySidecar(mediaPath, configuration.FilteredAudioCachePath);
-        _logger.LogInformation("Created and promoted an H.264-compatible filtered media version at {Path}.", mediaPath);
-        return true;
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidDataException($"Playback could not be checked: {result.Error.Trim()}");
+        }
     }
 
     private static string GetAnalysisSignature(
@@ -387,7 +547,10 @@ public sealed class ProcessLibraryTask : IScheduledTask
         string? captionPath)
     {
         var media = new FileInfo(mediaPath);
-        var pipeline = new FileInfo(configuration.PipelineScriptPath);
+        var pipeline = new FileInfo(Path.GetFullPath(configuration.PipelineScriptPath));
+        string projectRoot = Path.GetDirectoryName(pipeline.DirectoryName!)!;
+        var analysis = new FileInfo(Path.Combine(projectRoot, "src", "curse_filter", "pipeline.py"));
+        var profanity = new FileInfo(Path.Combine(projectRoot, "config", "profanity.en.txt"));
         var caption = captionPath is not null && File.Exists(captionPath)
             ? new FileInfo(captionPath)
             : null;
@@ -396,6 +559,8 @@ public sealed class ProcessLibraryTask : IScheduledTask
             media.Length,
             media.LastWriteTimeUtc.Ticks,
             pipeline.LastWriteTimeUtc.Ticks,
+            analysis.LastWriteTimeUtc.Ticks,
+            profanity.LastWriteTimeUtc.Ticks,
             selectedMode,
             configuration.AlignmentModel,
             configuration.TranscriptionModel,
@@ -457,7 +622,8 @@ public sealed class ProcessLibraryTask : IScheduledTask
         string mediaPath,
         string filteredAudioPath,
         string playbackPath,
-        string ffmpegPath,
+        string reportPath,
+        PluginConfiguration configuration,
         string ffprobePath,
         CancellationToken cancellationToken)
     {
@@ -466,6 +632,7 @@ public sealed class ProcessLibraryTask : IScheduledTask
         string temporaryPath = Path.Combine(
             directory,
             $".{Path.GetFileNameWithoutExtension(mediaPath)}.{Guid.NewGuid():N}.cursefilter.partial.mkv");
+        string ffmpegPath = configuration.FfmpegPath;
         try
         {
             bool copyCompatibleVideo = await HasCompatibleVideoAsync(
@@ -553,6 +720,8 @@ public sealed class ProcessLibraryTask : IScheduledTask
                     "The generated file did not contain H.264 yuv420p compatibility video.");
             }
 
+            await VerifyBleepTimingAsync(mediaPath, temporaryPath, reportPath, configuration, cancellationToken)
+                .ConfigureAwait(false);
             File.Move(temporaryPath, playbackPath);
         }
         finally
@@ -636,28 +805,37 @@ public sealed class ProcessLibraryTask : IScheduledTask
             ?? throw new InvalidOperationException($"Media item has no parent directory: {mediaPath}");
         string stem = Path.GetFileNameWithoutExtension(mediaPath);
         string canonicalPath = Path.Combine(directory, $"{stem}.eng.srt");
-        if (File.Exists(canonicalPath))
-        {
-            return canonicalPath;
-        }
-
         string[] subtitleFiles = Directory.GetFiles(directory, "*.srt", SearchOption.TopDirectoryOnly);
-        if (subtitleFiles.Length == 0)
-        {
-            return null;
-        }
-
+        bool hasSingleVideo = Directory.EnumerateFiles(directory)
+            .Count(path => VideoExtensions.Contains(Path.GetExtension(path))) == 1;
         Match episodeMatch = Regex.Match(stem, @"S\d{1,2}E\d{1,3}", RegexOptions.IgnoreCase);
         string? episodeToken = episodeMatch.Success ? episodeMatch.Value : null;
-        var candidates = subtitleFiles
-            .Where(path => !Path.GetFileName(path).Contains("forced", StringComparison.OrdinalIgnoreCase))
+        var localCandidates = subtitleFiles
             .Select(path => new
             {
                 Path = path,
-                Score = ScoreCaptionSidecar(path, stem, episodeToken, subtitleFiles.Length)
+                Score = ScoreCaptionSidecar(path, stem, episodeToken, subtitleFiles.Length, hasSingleVideo)
             })
-            .Where(candidate => candidate.Score >= 0)
-            .OrderByDescending(candidate => candidate.Score)
+            .Where(candidate => candidate.Score >= 0);
+
+        string subsDirectory = Path.Combine(directory, "Subs");
+        var bundledCandidates = hasSingleVideo && Directory.Exists(subsDirectory)
+            ? Directory.EnumerateFiles(subsDirectory, "*.srt")
+                .Where(path => HasEnglishSubtitleLabel(Path.GetFileNameWithoutExtension(path)))
+                .Select(path => new { Path = path, Score = 0 })
+            : [];
+
+        var candidates = localCandidates.Concat(bundledCandidates)
+            .Where(candidate => !IsPartialSubtitle(SubtitleLabel(candidate.Path, stem)))
+            .Select(candidate => new
+            {
+                candidate.Path,
+                candidate.Score,
+                CueCount = CountCaptionCues(candidate.Path),
+            })
+            .Where(candidate => candidate.CueCount > 0)
+            .OrderByDescending(candidate => candidate.CueCount)
+            .ThenByDescending(candidate => candidate.Score)
             .ThenBy(candidate => candidate.Path, StringComparer.OrdinalIgnoreCase)
             .ToArray();
         if (candidates.Length == 0)
@@ -669,7 +847,7 @@ public sealed class ProcessLibraryTask : IScheduledTask
         string selectedName = Path.GetFileNameWithoutExtension(selectedPath);
         bool alreadyJellyfinNamed = selectedName.Equals(stem, StringComparison.OrdinalIgnoreCase)
             || selectedName.StartsWith(stem + ".", StringComparison.OrdinalIgnoreCase);
-        if (alreadyJellyfinNamed)
+        if (alreadyJellyfinNamed || File.Exists(canonicalPath))
         {
             return selectedPath;
         }
@@ -679,13 +857,45 @@ public sealed class ProcessLibraryTask : IScheduledTask
         return canonicalPath;
     }
 
+    private static bool HasEnglishSubtitleLabel(string name)
+    {
+        return Regex.IsMatch(name, @"(^|[. _-])(eng|en|english)([. _-]|$)", RegexOptions.IgnoreCase);
+    }
+
+    private static string SubtitleLabel(string path, string mediaStem)
+    {
+        string name = Path.GetFileNameWithoutExtension(path);
+        if (name.Equals(mediaStem, StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
+        return name.StartsWith(mediaStem + ".", StringComparison.OrdinalIgnoreCase)
+            ? name[(mediaStem.Length + 1)..]
+            : name;
+    }
+
+    private static bool IsPartialSubtitle(string label)
+    {
+        return Regex.IsMatch(label, @"(^|[. _-])(forced|signs|songs|commentary)([. _-]|$)", RegexOptions.IgnoreCase);
+    }
+
     private static int ScoreCaptionSidecar(
         string captionPath,
         string mediaStem,
         string? episodeToken,
-        int subtitleCount)
+        int subtitleCount,
+        bool hasSingleVideo)
     {
         string captionStem = Path.GetFileNameWithoutExtension(captionPath);
+        string label = SubtitleLabel(captionPath, mediaStem);
+        bool isEnglish = HasEnglishSubtitleLabel(label);
+        string firstTag = Regex.Split(label, @"[. _-]", RegexOptions.None)[0];
+        if (!isEnglish && LanguageCodes.Contains(firstTag))
+        {
+            return -1;
+        }
+
         int score;
         if (captionStem.Equals($"{mediaStem}.eng", StringComparison.OrdinalIgnoreCase))
         {
@@ -708,6 +918,10 @@ public sealed class ProcessLibraryTask : IScheduledTask
         {
             score = 700;
         }
+        else if (hasSingleVideo && isEnglish)
+        {
+            score = 600;
+        }
         else if (subtitleCount == 1)
         {
             score = 500;
@@ -717,15 +931,9 @@ public sealed class ProcessLibraryTask : IScheduledTask
             return -1;
         }
 
-        if (Regex.IsMatch(captionStem, @"(^|[. _-])(eng|en|english)([. _-]|$)", RegexOptions.IgnoreCase))
+        if (isEnglish)
         {
             score += 40;
-        }
-
-        if (captionStem.Contains("sdh", StringComparison.OrdinalIgnoreCase)
-            || captionStem.Contains("hearing", StringComparison.OrdinalIgnoreCase))
-        {
-            score -= 10;
         }
 
         return score;
@@ -738,40 +946,61 @@ public sealed class ProcessLibraryTask : IScheduledTask
         string ffprobePath,
         CancellationToken cancellationToken)
     {
-        int? streamIndex = await SelectEmbeddedEnglishCaptionAsync(
+        int[] streamIndexes = await SelectEmbeddedEnglishCaptionsAsync(
             mediaPath,
             ffprobePath,
             cancellationToken).ConfigureAwait(false);
-        if (streamIndex is null)
-        {
-            return false;
-        }
 
         string temporaryPath = captionPath + ".partial.srt";
-        var arguments = new[]
+        string bestPath = captionPath + ".best.srt";
+        int bestCueCount = 0;
+        try
         {
-            "-hide_banner", "-loglevel", "error", "-y",
-            "-i", mediaPath,
-            "-map", $"0:{streamIndex.Value}",
-            "-c:s", "srt",
-            temporaryPath
-        };
-        ProcessResult result = await RunProcessAsync(ffmpegPath, arguments, cancellationToken).ConfigureAwait(false);
-        if (result.ExitCode != 0 || !File.Exists(temporaryPath))
-        {
-            if (File.Exists(temporaryPath))
+            foreach (int streamIndex in streamIndexes)
             {
+                var arguments = new[]
+                {
+                    "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", mediaPath,
+                    "-map", $"0:{streamIndex}",
+                    "-c:s", "srt",
+                    temporaryPath
+                };
+                ProcessResult result = await RunProcessAsync(ffmpegPath, arguments, cancellationToken).ConfigureAwait(false);
+                if (result.ExitCode == 0 && File.Exists(temporaryPath))
+                {
+                    int cueCount = CountCaptionCues(temporaryPath);
+                    if (cueCount > bestCueCount)
+                    {
+                        File.Move(temporaryPath, bestPath, true);
+                        bestCueCount = cueCount;
+                    }
+                }
+
                 File.Delete(temporaryPath);
             }
 
-            return false;
-        }
+            if (bestCueCount == 0)
+            {
+                return false;
+            }
 
-        File.Move(temporaryPath, captionPath, true);
-        return true;
+            File.Move(bestPath, captionPath, true);
+            return true;
+        }
+        finally
+        {
+            File.Delete(temporaryPath);
+            File.Delete(bestPath);
+        }
     }
 
-    private static async Task<int?> SelectEmbeddedEnglishCaptionAsync(
+    private static int CountCaptionCues(string path)
+    {
+        return File.ReadLines(path).Count(line => line.Contains(" --> ", StringComparison.Ordinal));
+    }
+
+    private static async Task<int[]> SelectEmbeddedEnglishCaptionsAsync(
         string mediaPath,
         string ffprobePath,
         CancellationToken cancellationToken)
@@ -787,13 +1016,13 @@ public sealed class ProcessLibraryTask : IScheduledTask
         ProcessResult result = await RunProcessAsync(ffprobePath, arguments, cancellationToken).ConfigureAwait(false);
         if (result.ExitCode != 0 || string.IsNullOrWhiteSpace(result.Output))
         {
-            return null;
+            return [];
         }
 
         using JsonDocument document = JsonDocument.Parse(result.Output);
         if (!document.RootElement.TryGetProperty("streams", out JsonElement streams))
         {
-            return null;
+            return [];
         }
 
         var candidates = new List<(int Index, int Score)>();
@@ -842,15 +1071,15 @@ public sealed class ProcessLibraryTask : IScheduledTask
                 }
             }
 
-            if (forced != 0 || title.Contains("forced", StringComparison.OrdinalIgnoreCase))
+            if (forced != 0 || IsPartialSubtitle(title))
             {
                 continue;
             }
 
             int score = 100;
-            if (hearingImpaired == 0
-                && !title.Contains("sdh", StringComparison.OrdinalIgnoreCase)
-                && !title.Contains("hearing", StringComparison.OrdinalIgnoreCase))
+            if (hearingImpaired != 0
+                || title.Contains("sdh", StringComparison.OrdinalIgnoreCase)
+                || title.Contains("hearing", StringComparison.OrdinalIgnoreCase))
             {
                 score += 20;
             }
@@ -861,8 +1090,8 @@ public sealed class ProcessLibraryTask : IScheduledTask
         return candidates
             .OrderByDescending(candidate => candidate.Score)
             .ThenBy(candidate => candidate.Index)
-            .Select(candidate => (int?)candidate.Index)
-            .FirstOrDefault();
+            .Select(candidate => candidate.Index)
+            .ToArray();
     }
 
     private static async Task<ProcessResult> RunProcessAsync(
@@ -891,11 +1120,35 @@ public sealed class ProcessLibraryTask : IScheduledTask
 
         Task<string> outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
         Task<string> errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch (InvalidOperationException) when (process.HasExited)
+            {
+            }
+
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+
         return new ProcessResult(
             process.ExitCode,
             await outputTask.ConfigureAwait(false),
             await errorTask.ConfigureAwait(false));
+    }
+
+    private sealed class BleepTimingException(string message) : IOException(message)
+    {
     }
 
     private sealed record ProcessResult(int ExitCode, string Output, string Error);

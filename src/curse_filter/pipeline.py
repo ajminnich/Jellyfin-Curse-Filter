@@ -680,6 +680,24 @@ def _canonical_aac_layout_suffix(channel_layout: str) -> str:
     )
 
 
+def _mix_channel_layout(channel_layout: str, channels: int) -> str:
+    if channels < 1:
+        raise ValueError("Invalid source audio channel count")
+    return channel_layout if channel_layout not in {"", "unknown"} else f"{channels}c"
+
+
+def _filtered_audio_output_args(codec: str, bitrate: str) -> list[str]:
+    codec_args = (
+        ["-c:a", "eac3", "-b:a", "256k"]
+        if codec == "eac3"
+        else ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", bitrate]
+    )
+    return [
+        *codec_args, "-metadata:s:a:0", "language=eng",
+        "-metadata:s:a:0", "title=Filtered English (Bleep)", "-disposition:a:0", "default",
+    ]
+
+
 def _timeline_expression(intervals: Sequence[CensorInterval]) -> str:
     return "+".join(f"between(t,{interval.start:.3f},{interval.end:.3f})" for interval in intervals) or "0"
 
@@ -700,9 +718,7 @@ def render_bleep_audio(
         _canonical_aac_layout_suffix(channel_layout) if output_codec == "aac" else ""
     )
     timeline = _timeline_expression(intervals)
-    if channels < 1:
-        raise ValueError(f"Invalid audio channel count in {media_path}")
-    mix_layout = channel_layout if channel_layout not in {"", "unknown"} else f"{channels}c"
+    mix_layout = _mix_channel_layout(channel_layout, channels)
     tone_mapping = "c0=c0|c1=c0" if channels > 1 else "c0=c0"
     # Use the same audio clock and layout for both inputs to amix.
     filter_graph = (
@@ -727,11 +743,6 @@ def render_bleep_audio(
         ) as filter_script:
             filter_script.write(filter_graph)
             filter_script_path = Path(filter_script.name)
-        codec_arguments = (
-            ["-c:a", "eac3", "-b:a", "256k"]
-            if output_codec == "eac3"
-            else ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", options.audio_bitrate]
-        )
         _run(
             [
                 options.ffmpeg_path,
@@ -749,13 +760,7 @@ def render_bleep_audio(
                 filter_script_path,
                 "-map",
                 "[out]",
-                *codec_arguments,
-                "-metadata:s:a:0",
-                "language=eng",
-                "-metadata:s:a:0",
-                "title=Filtered English (Bleep)",
-                "-disposition:a:0",
-                "default",
+                *_filtered_audio_output_args(output_codec, options.audio_bitrate),
                 output_path,
             ]
         )
@@ -771,8 +776,10 @@ def process_media(
     options: ProcessingOptions,
     *,
     render_audio: bool = True,
+    report_path: Path | None = None,
 ) -> Path:
     media_path = media_path.resolve()
+    source = media_path.stat()
     caption_path = caption_path.resolve() if caption_path is not None else None
     output_path = output_path.resolve()
     if options.analysis_mode not in {"auto", "captions", "audio"}:
@@ -821,10 +828,15 @@ def process_media(
         )
 
     merged = merge_intervals(intervals)
-    report_path = options.report_dir / f"{media_path.stem}.censor.json"
+    latest = media_path.stat()
+    if (latest.st_size, latest.st_mtime_ns) != (source.st_size, source.st_mtime_ns):
+        raise ValueError("The source file changed during timing analysis")
+    report_path = report_path or options.report_dir / f"{media_path.stem}.censor.json"
     report = {
-        "schema_version": 3,
+        "schema_version": 4,
         "media_path": str(media_path),
+        "source_bytes": source.st_size,
+        "source_mtime_ns": source.st_mtime_ns,
         "caption_path": str(caption_path) if caption_path is not None else None,
         "output_path": str(output_path),
         "analysis_mode": selected_mode,
@@ -841,6 +853,7 @@ def process_media(
         "interval_count": len(merged),
         "intervals": [asdict(interval) for interval in merged],
     }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     if render_audio and merged:
         render_bleep_audio(media_path, output_path, merged, options)

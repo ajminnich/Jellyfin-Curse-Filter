@@ -143,6 +143,7 @@ foreach ($requestedPath in $MediaPath) {
 
         $outputProbe = Get-MediaProbe -Path $temporaryPath
         Assert-RepairedMedia -SourceProbe $sourceProbe -OutputProbe $outputProbe -Path $temporaryPath
+        & (Join-Path $PSScriptRoot 'verify_packet_layout.ps1') -MediaPath $temporaryPath -FfmpegPath $FfmpegPath
 
         Move-Item -LiteralPath $sourcePath -Destination $rollbackPath
         try {

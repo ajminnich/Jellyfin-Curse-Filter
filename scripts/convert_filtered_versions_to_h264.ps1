@@ -82,6 +82,7 @@ Get-ChildItem -LiteralPath $resolvedMediaRoot -File -Filter $FilePattern |
                 [math]::Abs($sourceDuration - $outputDuration) -gt 0.1) {
                 throw "Validation failed for H.264 output: $($_.Name)"
             }
+            & (Join-Path $PSScriptRoot 'verify_packet_layout.ps1') -MediaPath $temporaryPath -FfmpegPath $FfmpegPath
 
             $derivedBackupPath = $sourcePath + '.hevc-backup'
             if (Test-Path -LiteralPath $derivedBackupPath) {

@@ -12,10 +12,12 @@ pipeline that creates default English audio tracks with profanity replaced by a
 bleep. It supports both caption-guided alignment and caption-free Whisper audio
 analysis. Original media files are preserved as reversible backup files.
 
-In `auto` mode the pipeline first looks for an English `.srt` beside the video,
-then prefers a full non-forced embedded English track (regular English before
-SDH). A matching same-folder subtitle with a nonstandard filename is copied to
-`<video>.eng.srt` so Jellyfin can discover it. The pipeline then uses Wav2Vec2
+In `auto` mode the plugin compares English SRT sidecars and embedded English
+subtitles it can extract as text. It looks in a movie's `Subs` folder when the
+folder contains only one video. It skips tracks labeled as forced and prefers
+the track with the most subtitle cues. A matching sidecar with a nonstandard
+filename can be copied to `<video>.eng.srt` so Jellyfin can discover it.
+The pipeline then uses Wav2Vec2
 CTC forced alignment on the NVIDIA GPU to propose word timings. A second
 pass in the Python pipeline reuses those scores and checks the alignment
 within the subtitle cue. It can retime a bleep or skip a weak match. The JSON
@@ -25,8 +27,23 @@ When captions are unavailable, Whisper `small.en`
 transcribes the first audio track with word timestamps and finds profanity
 directly from the audio. Results are cached in JSON before FFmpeg creates a
 separate audio file. For Jellyfin playback, the plugin uses the NVIDIA GPU to
-create an H.264 High/yuv420p Matroska compatibility version. After validation,
-that copy takes the item's normal `.mkv` filename so Jellyfin shows one item.
+create an H.264 High/yuv420p Matroska compatibility version. Before making it
+the default, the plugin checks the tone windows in the finished audio against
+the timing report. On a timing mismatch it rebuilds the track once from
+the saved intervals and verifies the finished file again. The retry works
+from the original audio and uses no speech model. If it still fails,
+the original stays in place and the mismatch goes in the Jellyfin log.
+The verifier also rejects a copy when video and filtered audio packets for the
+same part of the timeline are stored too far apart. Jellyfin logs the packet
+timestamps and keeps the original available for playback.
+When preparing a replacement with a separate tool, run the same check on the
+staged file before putting it in the library.
+
+```powershell
+.\scripts\verify_packet_layout.ps1 -MediaPath 'C:\staging\Episode.mkv'
+```
+
+Once verified, the copy takes the item's normal `.mkv` filename so Jellyfin shows one item.
 The untouched source is retained with `.cursefilter-original` appended, an extension
 Jellyfin ignores. Filtered audio is first/default, and the original audio remains
 selectable as the next track. This avoids green-screen failures on clients whose
@@ -45,8 +62,8 @@ under the ignored backup extension.
 The checked-in defaults are:
 
 - Automatic caption-guided or caption-free English analysis
-- Same-folder subtitle discovery and Jellyfin-compatible sidecar naming
-- Full non-forced English embedded subtitles preferred over forced/SDH tracks
+- English subtitle discovery beside the video, in movie `Subs` folders, and in
+  embedded text tracks
 - GPU analysis (`cuda`)
 - `facebook/wav2vec2-base-960h` alignment model
 - `small.en` Whisper transcription model

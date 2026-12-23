@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $MediaDirectory,
 
-    [int] $ExpectedCount = 0
+    [int] $ExpectedCount = 0,
+
+    [string] $FfmpegPath = 'C:\Program Files\Jellyfin\Server\ffmpeg.exe'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +46,7 @@ foreach ($operation in $operations) {
         continue
     }
 
+    & (Join-Path $PSScriptRoot 'verify_packet_layout.ps1') -MediaPath $operation.Filtered -FfmpegPath $FfmpegPath
     Move-Item -LiteralPath $operation.Original -Destination $operation.Backup
     try {
         Move-Item -LiteralPath $operation.Filtered -Destination $operation.Original
