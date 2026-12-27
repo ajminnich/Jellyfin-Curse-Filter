@@ -8,12 +8,12 @@
     "category": "MoviesAndShows",
     "versions": [
       {
-        "version": "0.2.5.0",
-        "changelog": "Checks caption-based bleep placement using the existing speech scores, keeps rendered bleeps aligned to the timing report, and handles Unicode paths in analysis reports.",
+        "version": "0.2.6.0",
+        "changelog": "Renders bleeps directly at sample boundaries and keeps filtered audio and video packets in playback order.",
         "targetAbi": "10.11.11.0",
-        "sourceUrl": "https://github.com/ajminnich/Jellyfin-Curse-Filter/releases/download/v0.2.5.0/Jellyfin.Plugin.CurseFilter_0.2.5.0.zip",
-        "checksum": "401da3ed6224797f4a9d4a5ad739896f5e378475a169fec8c1086a0fe8e2b596",
-        "timestamp": "2026-11-27T18:18:45Z"
+        "sourceUrl": "https://github.com/ajminnich/Jellyfin-Curse-Filter/releases/download/v0.2.6.0/Jellyfin.Plugin.CurseFilter_0.2.6.0.zip",
+        "checksum": "1aa29a17b5199ae1f0d4495afac8424de184bc7f75dac1a113f1102d39582a63",
+        "timestamp": "2026-12-27T23:06:59Z"
       }
     ]
   }

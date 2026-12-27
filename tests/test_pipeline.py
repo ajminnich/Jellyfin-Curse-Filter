@@ -214,3 +214,37 @@ def test_renderer_preserves_channels_when_mixing_the_tone(tmp_path: Path) -> Non
         assert source_layout == layout or (channels == 1 and not source_layout)
         render_bleep_audio(source, output, intervals, options)
         assert _audio_stream_properties(ffprobe, output) == ("aac", output_layout, channels)
+
+
+def test_renderer_verifies_dense_bleep_timeline(tmp_path: Path) -> None:
+    import json
+    import subprocess
+
+    import pytest
+
+    from curse_filter.verification import verify_playback
+
+    ffmpeg = Path("C:/Program Files/Jellyfin/Server/ffmpeg.exe")
+    if not ffmpeg.is_file() or not ffmpeg.with_name("ffprobe.exe").is_file():
+        pytest.skip("Jellyfin FFmpeg is required for the dense timeline integration test")
+
+    source = tmp_path / "source.wav"
+    subprocess.run([
+        str(ffmpeg), "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+        "-t", "74", str(source),
+    ], check=True)
+    intervals = [
+        CensorInterval(i / 2 + 0.125, i / 2 + 0.375, "test", i, "test")
+        for i in range(146)
+    ]
+    output = tmp_path / "filtered.mka"
+    options = ProcessingOptions(ffmpeg, tmp_path / "profanity.txt", tmp_path, tmp_path)
+    render_bleep_audio(source, output, intervals, options)
+    report = tmp_path / "report.json"
+    report.write_text(json.dumps({
+        "media_path": str(source),
+        "settings": {"beep_frequency": options.beep_frequency},
+        "interval_count": len(intervals),
+        "intervals": [{"start": interval.start, "end": interval.end} for interval in intervals],
+    }), encoding="utf-8")
+    assert verify_playback(ffmpeg, source, output, report)["verified_bleeps"] == len(intervals)

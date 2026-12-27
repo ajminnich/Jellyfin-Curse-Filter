@@ -609,25 +609,6 @@ def merge_intervals(intervals: Iterable[CensorInterval], maximum_gap: float = 0.
     return merged
 
 
-def _duration_seconds(ffprobe_path: Path, media_path: Path) -> float:
-    result = subprocess.run(
-        [
-            str(ffprobe_path),
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(media_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return float(result.stdout.strip())
-
-
 def _audio_stream_properties(ffprobe_path: Path, media_path: Path) -> tuple[str, str, int]:
     result = subprocess.run(
         [
@@ -698,75 +679,24 @@ def _filtered_audio_output_args(codec: str, bitrate: str) -> list[str]:
     ]
 
 
-def _timeline_expression(intervals: Sequence[CensorInterval]) -> str:
-    return "+".join(f"between(t,{interval.start:.3f},{interval.end:.3f})" for interval in intervals) or "0"
-
-
 def render_bleep_audio(
     media_path: Path,
     output_path: Path,
     intervals: Sequence[CensorInterval],
     options: ProcessingOptions,
 ) -> None:
+    from .repair import render_audio
+    from .verification import TimingReport
+
     if not intervals:
         raise ValueError("Refusing to render a filtered track with no censor intervals")
-    ffprobe_path = options.ffmpeg_path.with_name("ffprobe.exe")
-    duration = _duration_seconds(ffprobe_path, media_path)
-    source_codec, channel_layout, channels = _audio_stream_properties(ffprobe_path, media_path)
-    output_codec = _filtered_audio_codec(source_codec, channels)
-    layout_suffix = (
-        _canonical_aac_layout_suffix(channel_layout) if output_codec == "aac" else ""
+    report = TimingReport(
+        intervals=[(interval.start, interval.end) for interval in intervals],
+        frequency=options.beep_frequency,
+        volume=options.beep_volume,
+        audio_bitrate=options.audio_bitrate,
     )
-    timeline = _timeline_expression(intervals)
-    mix_layout = _mix_channel_layout(channel_layout, channels)
-    tone_mapping = "c0=c0|c1=c0" if channels > 1 else "c0=c0"
-    # Use the same audio clock and layout for both inputs to amix.
-    filter_graph = (
-        f"[0:a:0]aresample=48000:first_pts=0,aformat=channel_layouts={mix_layout},asetnsamples=n=480:p=0,"
-        f"volume=0:enable='{timeline}'[clean];"
-        "[1:a]asetnsamples=n=480:p=0,"
-        f"volume=0:enable='not({timeline})',volume={options.beep_volume:.3f},"
-        f"pan={mix_layout}|{tone_mapping}[beep];"
-        "[clean][beep]amix=inputs=2:duration=first:normalize=0"
-        f"{layout_suffix}[out]"
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    filter_script_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            suffix=".ffilter",
-            prefix="curse-filter-",
-            dir=output_path.parent,
-            delete=False,
-        ) as filter_script:
-            filter_script.write(filter_graph)
-            filter_script_path = Path(filter_script.name)
-        _run(
-            [
-                options.ffmpeg_path,
-                "-hide_banner",
-                "-loglevel",
-                "warning",
-                "-y",
-                "-i",
-                media_path,
-                "-f",
-                "lavfi",
-                "-i",
-                f"sine=frequency={options.beep_frequency}:sample_rate=48000:duration={duration:.3f}",
-                "-filter_complex_script",
-                filter_script_path,
-                "-map",
-                "[out]",
-                *_filtered_audio_output_args(output_codec, options.audio_bitrate),
-                output_path,
-            ]
-        )
-    finally:
-        if filter_script_path is not None:
-            filter_script_path.unlink(missing_ok=True)
+    render_audio(options.ffmpeg_path, media_path, output_path, report)
 
 
 def process_media(

@@ -695,6 +695,8 @@ public sealed class ProcessLibraryTask : IScheduledTask
                 "-c:a", "copy",
                 "-c:s", "copy",
                 "-c:t", "copy",
+                // Wait for audio packets while the video encoder buffers its first frames.
+                "-max_interleave_delta", "0",
                 "-metadata:s:a:0", "language=eng",
                 "-metadata:s:a:0", $"title={FilteredTrackTitle}",
                 "-metadata:s:a:1", "title=Original English",

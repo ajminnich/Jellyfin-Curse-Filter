@@ -57,7 +57,10 @@ def _check_process(process: subprocess.Popen, errors: BinaryIO, name: str) -> No
 
 
 def render_from_report(ffmpeg: Path, original: Path, output: Path, report_path: Path) -> None:
-    report = load_timing_report(original, report_path)
+    render_audio(ffmpeg, original, output, load_timing_report(original, report_path))
+
+
+def render_audio(ffmpeg: Path, original: Path, output: Path, report: TimingReport) -> None:
     source_codec, layout, channels = _audio_stream_properties(ffmpeg.with_name("ffprobe.exe"), original)
     mix_layout = _mix_channel_layout(layout, channels)
     codec = _filtered_audio_codec(source_codec, channels)
